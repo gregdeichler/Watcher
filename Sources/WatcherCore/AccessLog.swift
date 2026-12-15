@@ -16,6 +16,14 @@ public final class AccessParser {
         "/v1/chat/completions", "/v1/completions", "/v1/embeddings",
         "/v1/responses", "/v1/messages"
     ]
+    private let combinedClock: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.calendar = Calendar(identifier: .gregorian)
+        f.dateFormat = "dd/MMM/yyyy:HH:mm:ss Z"
+        f.isLenient = false
+        return f
+    }()
     private let clock: DateFormatter
     public init(timeZone: TimeZone = .current) {
         clock = DateFormatter()
@@ -25,8 +33,27 @@ public final class AccessParser {
         clock.dateFormat = "yyyy/MM/dd - HH:mm:ss"
         clock.isLenient = false
     }
+    public func timestamp(_ line: Substring) -> Date? {
+        guard line.hasPrefix("[GIN]"), let divider = line.firstIndex(of: "|") else { return nil }
+        return clock.date(from: line[..<divider].dropFirst(5).trimmingCharacters(in: .whitespaces))
+    }
+
     public func parse(_ line: Substring) -> AccessEvent? {
-        guard line.hasPrefix("[GIN]") else { return nil }
+        guard line.hasPrefix("[GIN]") else {
+            // Strict Common/Combined Log Format. Ignore client, referrer and agent.
+            let fields = line.split(separator: "\"", maxSplits: 3, omittingEmptySubsequences: false)
+            guard fields.count >= 3, let start = fields[0].firstIndex(of: "["),
+                  let end = fields[0].lastIndex(of: "]"), start < end,
+                  fields[0][..<start].split(separator:" ").count == 3 else { return nil }
+            let req = fields[1].split(separator: " ")
+            guard req.count == 3, req[0] == "POST", req[2].hasPrefix("HTTP/"),
+                  let route = req[1].split(separator:"?", maxSplits:1).first,
+                  routes.contains(String(route)),
+                  let code = fields[2].split(separator:" ").first.flatMap({ Int($0) }),
+                  (200...599).contains(code),
+                  let date = combinedClock.date(from:String(fields[0][fields[0].index(after:start)..<end])) else { return nil }
+            return AccessEvent(date:date, status:code)
+        }
         let parts = line.split(separator: "|", omittingEmptySubsequences: false)
         guard parts.count == 5 else { return nil }
         let request = parts[4].split(whereSeparator: \.isWhitespace)
@@ -36,7 +63,7 @@ public final class AccessParser {
         let target = quoted.dropFirst().dropLast().split(separator: "?", maxSplits: 1).first
         guard let target, routes.contains(String(target)),
               let status = Int(parts[1].trimmingCharacters(in: .whitespaces)), (200...599).contains(status),
-              let date = clock.date(from: parts[0].dropFirst(5).trimmingCharacters(in: .whitespaces)) else { return nil }
+              let date = timestamp(line) else { return nil }
         return AccessEvent(date: date, status: status)
     }
 }
@@ -51,6 +78,7 @@ public struct UsageSnapshot: Codable, Equatable {
     public var hours: [Int64: Hour] = [:]
     public var last: Date? = nil
     public var limitedHistory = false
+    public var earliestLogRecord: Date? = nil
     public init() {}
     public static func hourKey(_ date: Date) -> Int64 {
         Int64(floor(date.timeIntervalSince1970 / 3600))
@@ -70,6 +98,9 @@ public struct UsageSnapshot: Codable, Equatable {
         let limit = Self.hourKey(now.addingTimeInterval(-31 * 86400))
         hours = hours.filter { $0.key >= limit && $0.key <= Self.hourKey(now) + 1 }
         if let value = last, Self.hourKey(value) < limit { last = nil }
+        if let value = earliestLogRecord, Self.hourKey(value) < limit {
+            earliestLogRecord = Date(timeIntervalSince1970: Double(limit) * 3600)
+        }
     }
 }
 
@@ -107,8 +138,19 @@ public final class AccessLogReader {
         parser = AccessParser(timeZone: timeZone)
         if FileManager.default.fileExists(atPath: stateURL.path) {
             let data = try Data(contentsOf: stateURL)
-            let saved = try JSONDecoder().decode(State.self, from: data)
-            state = saved.logPath == self.logURL.path ? saved : State(logPath: self.logURL.path)
+            do {
+                let saved = try JSONDecoder().decode(State.self, from: data)
+                state = saved.logPath == self.logURL.path ? saved : State(logPath: self.logURL.path)
+            } catch is DecodingError {
+                // Keep one private recovery copy; do not allow corrupt state to
+                // block monitoring forever. Rebuild from bounded live backfill.
+                let backup = stateURL.appendingPathExtension("corrupt")
+                if !FileManager.default.fileExists(atPath: backup.path) {
+                    try FileManager.default.copyItem(at: stateURL, to: backup)
+                }
+                state = State(logPath: self.logURL.path)
+                state.usage.limitedHistory = true
+            }
         } else {
             state = State(logPath: self.logURL.path)
         }
@@ -155,7 +197,13 @@ public final class AccessLogReader {
                 c.droppingPartial = false
                 for line in String(decoding: complete, as: UTF8.self).split(separator: "\n")
                     where line.utf8.count <= 4096 {
-                    if let event = parser.parse(line) { next.usage.add(event, now: now) }
+                    let event = parser.parse(line)
+                    if let seen = event?.date ?? parser.timestamp(line),
+                       seen >= now.addingTimeInterval(-31 * 86400), seen <= now.addingTimeInterval(120),
+                       next.usage.earliestLogRecord.map({ seen < $0 }) ?? true {
+                        next.usage.earliestLogRecord = seen
+                    }
+                    if let event { next.usage.add(event, now: now) }
                 }
                 c.offset += UInt64(completeEnd)
             } else if bytes.count >= chunk {

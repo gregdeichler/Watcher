@@ -7,11 +7,32 @@ import Foundation
     }
     static func main() throws {
         let suite = Self()
+        let entry = #"127.0.0.1 - - [13/Dec/2026:10:24:00 -0500] "POST /v1/chat/completions HTTP/1.1" 201 200 "-" "Test""#
+        try suite.check(AccessParser().parse(entry[...])?.status == 201)
+        try suite.check(AccessParser().parse(entry.replacingOccurrences(of:"POST",with:"GET")[...]) == nil)
+        let url = Inventory.origin("http://localhost:8080/v1")!
+        try suite.check(url.absoluteString == "http://localhost:8080")
+        for bad in ["http://user:x@localhost:8000","http://localhost:1234/?key=bad","file:///tmp/file","https://localhost/secret"] {
+            try suite.check(Inventory.origin(bad) == nil)
+        }
+        let native = Data(#"{"models":[{"key":"m1","loaded_instances":[{}]},{"key":"m2","loaded_instances":[]}]}"#.utf8)
+        let ids = Data(#"{"data":[{"id":"m3"}]}"#.utf8)
+        try suite.check(Inventory.parse(native, origin:url, native:true)?.models.map(\.loaded) == [true,false])
+        let catalog = Inventory.parse(ids, origin:url, native:false)
+        try suite.check(catalog?.models.first?.name == "m3" && catalog?.models.first?.loaded == nil)
+        print("Combined log and runtime evidence checks passed")
         try suite.testParserExcludesHealthAndAdministrativeRoutes()
         try suite.testPartialLineAndRestartDoNotDoubleCount()
         try suite.testRotationAndMissingLogRecovery()
         try suite.testOversizedLineAndRetentionStayBounded()
-        print("4 regression tests passed")
+        try suite.testConcurrentDashboardInputsStayBounded()
+        try suite.testCorruptStateRecoversAndTracksLogCoverage()
+        #if os(macOS)
+        try suite.testHardwareSample()
+        print("7 regression tests passed (including live macOS metrics)")
+        #else
+        print("6 regression tests passed")
+        #endif
         if let path = ProcessInfo.processInfo.environment["WATCHER_SMOKE_LOG"] {
             try suite.space { _, state in
                 let reader = try AccessLogReader(logURL: URL(fileURLWithPath: path), stateURL: state)
@@ -95,4 +116,64 @@ import Foundation
             try check(totals(try reader.refresh(now: future)).0 == 0)
         }
     }
+    func testCorruptStateRecoversAndTracksLogCoverage() throws {
+        try space { log, state in
+            try Data("not json".utf8).write(to: state)
+            try Data(line("GET", "/api/ps").utf8).write(to: log)
+            let reader = try AccessLogReader(logURL: log, stateURL: state, timeZone: tz)
+            let sample = try reader.refresh(now: now)
+            try check(sample.sourceAvailable)
+            try check(sample.usage.earliestLogRecord == now)
+            try check(totals(sample).0 == 0)
+            try check(sample.usage.limitedHistory)
+            try check(FileManager.default.fileExists(atPath: state.appendingPathExtension("corrupt").path))
+        }
+    }
+
+    func testConcurrentDashboardInputsStayBounded() throws {
+        // Feed many batches through one long-lived reader. Counts survive restarts
+        // while retained state remains a tiny hourly aggregate, not a raw log.
+        try space { log, state in
+            try Data().write(to: log)
+            let reader = try AccessLogReader(logURL: log, stateURL: state, timeZone: tz)
+            let row = line()
+            let noise = line("GET", "/api/ps")
+            for index in 0..<180 {
+                try append(String(repeating: row + noise, count: 30), to: log)
+                let value = try reader.refresh(now: now)
+                try check(totals(value).0 == (index + 1) * 30)
+                try check(value.usage.hours.count == 1)
+            }
+            let bytes = try Data(contentsOf: state).count
+            try check(bytes < 2048)
+            let restarted = try AccessLogReader(logURL: log, stateURL: state, timeZone: tz)
+            try check(totals(try restarted.refresh(now: now)).0 == 5400)
+        }
+    }
+
+    #if os(macOS)
+    func testHardwareSample() throws {
+        let sampler = HardwareSampler()
+        let first = sampler.collect()
+        try check(first.cpu == nil && first.cpuCores.isEmpty)
+        Thread.sleep(forTimeInterval: 0.3)
+        let next = sampler.collect()
+        if let cpu = next.cpu {
+            try check(cpu.isFinite && (0...100).contains(cpu))
+            try check(!next.cpuCores.isEmpty)
+            try check(next.cpuCores.allSatisfy { $0.isFinite && (0...100).contains($0) })
+        }
+        if let gpu = next.gpu { try check(gpu.isFinite && (0...100).contains(gpu)) }
+        let physical = ProcessInfo.processInfo.physicalMemory
+        try check(next.memoryTotalBytes == physical)
+        try check((next.memoryUsedBytes ?? 0) > 0)
+        try check((next.memoryUsedBytes ?? UInt64.max) <= physical)
+        try check(next.swapUsedBytes != nil)
+        try check(next.pressure != "Unavailable")
+        try check(next.thermal != "Unavailable")
+        try check(next.powerWatts == nil && next.gpuMHz == nil)
+        print("Telemetry: CPU \(next.cpu != nil), GPU \(next.gpu != nil), RAM \(next.memoryUsedBytes != nil), swap \(next.swapUsedBytes != nil)")
+    }
+    #endif
+
 }

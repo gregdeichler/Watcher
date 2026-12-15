@@ -7,7 +7,8 @@ bin="$(swift build -c release --show-bin-path)/Watcher"
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/watcher-app.XXXXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 app="$scratch/Watcher.app"
-mkdir -p "$app/Contents/MacOS" dist
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" dist
+install -m 644 Resources/Watcher.icns "$app/Contents/Resources/Watcher.icns"
 install -m 755 "$bin" "$app/Contents/MacOS/Watcher"
 cat >"$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -18,9 +19,12 @@ cat >"$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>Watcher</string>
 <key>CFBundleIdentifier</key><string>com.deichler.watcher</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.1</string>
-<key>CFBundleVersion</key><string>1</string>
-<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleIconFile</key><string>Watcher</string>
+<key>NSLocalNetworkUsageDescription</key><string>Read the model list from the server you configure.</string>
+<key>NSPrincipalClass</key><string>NSApplication</string>
+<key>CFBundleShortVersionString</key><string>0.4.0</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 PLIST
